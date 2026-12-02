@@ -8,7 +8,7 @@ pages_build_output_dir = "public"
 [[d1_databases]]
 binding = "DB"
 database_name = "link-collection-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "d1f4febb-9c9d-4118-8648-bdf813cc9e10"
 
 # R2 bucket binding. Create first with:
 #   npx wrangler r2 bucket create link-collection-covers
