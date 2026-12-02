@@ -232,6 +232,7 @@ async function openDetail(id) {
   const l = r.link;
   $("#detailCover").src = l.cover || "";
   $("#detailCover").style.display = l.cover ? "" : "none";
+  $("#detailCoverMsg").textContent = "";
   $("#detailTitle").value = l.title || "";
   $("#detailNote").value = l.note || "";
   $("#detailMeta").textContent = `${l.url} · 添加于 ${l.createdAt || ""}${l.seenAt ? " · 已看 " + l.seenAt : ""}${l.healthStatus ? " · 链接状态：" + l.healthStatus : ""}`;
@@ -281,6 +282,30 @@ $("#detailDeleteBtn").addEventListener("click", async () => {
   if (!confirm("确定删除这条链接吗？")) return;
   await api("/api/links/" + state.detailId, { method: "DELETE" });
   await loadAll(); showView("home");
+});
+// Replace the cover of an existing entry: pick a local image (shrunk in
+// the browser, like the add page) or paste a remote image URL. The file is
+// uploaded via /api/upload-cover first, then PATCH sets the R2 coverKey.
+$("#detailCoverFile").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const dataUrl = await shrinkImage(f);
+    const r = await api("/api/upload-cover", { method: "POST", body: JSON.stringify({ dataUrl }) });
+    await api("/api/links/" + state.detailId, { method: "PATCH", body: JSON.stringify({ coverKey: r.coverKey }) });
+    $("#detailCoverMsg").textContent = "封面已更换";
+    openDetail(state.detailId); await loadAll();
+  } catch (err) { $("#detailCoverMsg").textContent = "封面更换失败：" + err.message; }
+  e.target.value = "";
+});
+$("#detailCoverUrlBtn").addEventListener("click", async () => {
+  const u = $("#detailCoverUrl").value.trim();
+  if (!u) { $("#detailCoverMsg").textContent = "请先粘贴封面图片地址"; return; }
+  try {
+    await api("/api/links/" + state.detailId, { method: "PATCH", body: JSON.stringify({ coverImageUrl: u }) });
+    $("#detailCoverMsg").textContent = "封面已更换";
+    $("#detailCoverUrl").value = "";
+    openDetail(state.detailId); await loadAll();
+  } catch (err) { $("#detailCoverMsg").textContent = "封面更换失败：" + err.message; }
 });
 
 // ---------------- settings ----------------

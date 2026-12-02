@@ -1,8 +1,10 @@
 // /api/links/:id
 // GET    — one link + related entries sharing a tag (max 8)
-// PATCH  — { title, note, rating (null clears), favorite, watchLater, seen, tags: [names] }
+// PATCH  — { title, note, rating (null clears), favorite, watchLater, seen, tags: [names],
+//            coverKey (R2 key from /api/upload-cover; null clears the cover),
+//            coverImageUrl (remote image URL, downloaded server-side to R2) }
 // DELETE — remove the link (its link_tags rows cascade)
-import { ok, fail, getLinkTags, setLinkTags, rowToLink } from "../_lib.js";
+import { ok, fail, getLinkTags, setLinkTags, rowToLink, downloadCoverToR2 } from "../_lib.js";
 
 async function load(env, id) {
   const row = await env.DB.prepare("SELECT * FROM links WHERE id = ?").bind(id).first();
@@ -44,6 +46,27 @@ export async function onRequestPatch(context) {
     await env.DB.prepare("UPDATE links SET seen = ?, seen_at = ? WHERE id = ?").bind(body.seen ? 1 : 0, body.seen ? new Date().toISOString() : null, id).run();
   }
   if (Array.isArray(body.tags)) await setLinkTags(env, id, body.tags);
+  // Set / replace / clear the cover. coverKey must be an R2 key already
+  // uploaded via /api/upload-cover; its existence is checked so a link
+  // never points at a cover that isn't there. coverImageUrl is a remote
+  // image URL, downloaded server-side to R2 like upload-cover's imageUrl.
+  if (body.coverKey !== undefined || body.coverImageUrl !== undefined) {
+    if (body.coverKey === null && body.coverImageUrl === undefined) {
+      await env.DB.prepare("UPDATE links SET cover_key = NULL, cover_url = NULL WHERE id = ?").bind(id).run();
+    } else if (typeof body.coverKey === "string" && body.coverKey.trim()) {
+      const key = body.coverKey.trim();
+      if (!key.startsWith("covers/") || key.includes("..")) return fail("封面地址不正确");
+      const obj = await env.COVERS.head(key);
+      if (!obj) return fail("封面文件不存在，请先上传");
+      await env.DB.prepare("UPDATE links SET cover_key = ?, cover_url = ? WHERE id = ?")
+        .bind(key, `/api/covers/${encodeURIComponent(key)}`, id).run();
+    } else if (typeof body.coverImageUrl === "string" && body.coverImageUrl.trim()) {
+      const d = await downloadCoverToR2(env, body.coverImageUrl.trim(), row.url);
+      if (!d.ok) return fail("封面下载失败：" + d.reason);
+      await env.DB.prepare("UPDATE links SET cover_key = ?, cover_url = ? WHERE id = ?")
+        .bind(d.coverKey, d.coverUrl, id).run();
+    }
+  }
   return ok({ link: await load(env, id) });
 }
 

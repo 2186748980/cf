@@ -86,6 +86,13 @@
   <section id="view-detail" class="view hidden">
     <button id="backBtn" class="btn small">← 返回</button>
     <img id="detailCover" class="detail-cover" alt="封面">
+    <div class="row">
+      <label class="btn small" for="detailCoverFile">更换封面</label>
+      <input id="detailCoverFile" type="file" accept="image/*" class="hidden">
+      <input id="detailCoverUrl" type="url" placeholder="或粘贴封面图片地址">
+      <button id="detailCoverUrlBtn" class="btn small">用此地址作封面</button>
+    </div>
+    <p id="detailCoverMsg" class="hint"></p>
     <label class="field">标题
       <input id="detailTitle" type="text">
     </label>
