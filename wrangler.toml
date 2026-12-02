@@ -1,0 +1,22 @@
+name = "link-collection"
+compatibility_date = "2026-11-01"
+pages_build_output_dir = "public"
+
+# D1 database binding. Create first with:
+#   npx wrangler d1 create link-collection-db
+# then paste the returned database_id below.
+[[d1_databases]]
+binding = "DB"
+database_name = "link-collection-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# R2 bucket binding. Create first with:
+#   npx wrangler r2 bucket create link-collection-covers
+[[r2_buckets]]
+binding = "COVERS"
+bucket_name = "link-collection-covers"
+
+# Secrets (do NOT put values here):
+#   npx wrangler pages secret put API_KEY
+# API_KEY is read as env.API_KEY in Functions. There is no default value.
+# Local dev: put API_KEY=... in .dev.vars (gitignored, never commit it).

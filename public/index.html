@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>链接收藏</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <h1 id="pageTitle">链接收藏</h1>
+    <button id="quickHideBtn" class="icon-btn" title="快速隐藏">隐藏</button>
+  </header>
+
+  <!-- Home -->
+  <section id="view-home" class="view">
+    <div class="search-row">
+      <input id="searchInput" type="search" placeholder="搜索标题或链接…" autocomplete="off">
+    </div>
+    <div id="tagCapsules" class="capsules"></div>
+    <div class="toolbar">
+      <select id="sortSelect" aria-label="排序">
+        <option value="recent">最近添加</option>
+        <option value="rating">评分最高</option>
+        <option value="random">随机</option>
+      </select>
+      <select id="ratingFilter" aria-label="评分筛选">
+        <option value="0">全部评分</option>
+        <option value="5">5 星</option>
+        <option value="4">4 星以上</option>
+        <option value="3">3 星以上</option>
+      </select>
+      <label class="check"><input type="checkbox" id="unseenFilter"> 未看过</label>
+      <button id="randomBtn" class="btn small">随机一条</button>
+    </div>
+    <div id="grid" class="grid"></div>
+    <p id="emptyMsg" class="empty hidden">这里还没有条目，去「添加」粘贴一条链接吧。</p>
+  </section>
+
+  <!-- Tags -->
+  <section id="view-tags" class="view hidden">
+    <div class="row">
+      <input id="newTagInput" type="text" placeholder="新建标签名" maxlength="30">
+      <button id="createTagBtn" class="btn">新建</button>
+    </div>
+    <div id="tagList" class="tag-list"></div>
+  </section>
+
+  <!-- Favorites / Watch later -->
+  <section id="view-fav" class="view hidden">
+    <div class="seg">
+      <button id="favTabFav" class="seg-btn active">收藏</button>
+      <button id="favTabLater" class="seg-btn">稍后看</button>
+    </div>
+    <div id="favGrid" class="grid"></div>
+    <p id="favEmpty" class="empty hidden">这里还没有条目。</p>
+  </section>
+
+  <!-- Add -->
+  <section id="view-add" class="view hidden">
+    <label class="field">链接
+      <input id="addUrl" type="url" placeholder="粘贴链接，例如 https://…">
+    </label>
+    <button id="fetchBtn" class="btn block">抓取封面和标题</button>
+    <p id="fetchMsg" class="hint"></p>
+    <div id="fetchPreview" class="preview hidden">
+      <img id="fetchCover" alt="封面预览">
+      <p id="fetchTitle"></p>
+    </div>
+    <label class="field">标题
+      <input id="addTitle" type="text" placeholder="抓不到时可手动填写">
+    </label>
+    <label class="field">封面（可选）
+      <input id="addCoverUrl" type="url" placeholder="粘贴图片地址，或用下面上传">
+      <input id="addCoverFile" type="file" accept="image/*">
+    </label>
+    <div class="field">标签（保存前必须选至少一个）
+      <div id="addTagPicker" class="capsules wrap"></div>
+    </div>
+    <button id="saveBtn" class="btn primary block">保存</button>
+    <p id="addMsg" class="hint"></p>
+  </section>
+
+  <!-- Detail -->
+  <section id="view-detail" class="view hidden">
+    <button id="backBtn" class="btn small">← 返回</button>
+    <img id="detailCover" class="detail-cover" alt="封面">
+    <label class="field">标题
+      <input id="detailTitle" type="text">
+    </label>
+    <div class="field">标签
+      <div id="detailTagPicker" class="capsules wrap"></div>
+    </div>
+    <div class="stars" id="detailStars" aria-label="评分"></div>
+    <p class="hint">点一下打分，再点同一颗星清除评分</p>
+    <label class="field">备注
+      <textarea id="detailNote" rows="3" placeholder="写点备注…"></textarea>
+    </label>
+    <div class="row">
+      <button id="openOriginalBtn" class="btn primary">打开原站</button>
+      <button id="detailFavBtn" class="btn">收藏</button>
+      <button id="detailLaterBtn" class="btn">稍后看</button>
+      <button id="detailDeleteBtn" class="btn danger">删除</button>
+    </div>
+    <p id="detailMeta" class="hint"></p>
+    <h2>同标签相关</h2>
+    <div id="relatedGrid" class="grid"></div>
+  </section>
+
+  <!-- Settings -->
+  <section id="view-settings" class="view hidden">
+    <h2>备份</h2>
+    <label class="check"><input type="checkbox" id="exportCovers"> 导出时把封面一起打包（文件会变大）</label>
+    <div class="row"><button id="exportBtn" class="btn">导出备份 JSON</button></div>
+    <div class="row">
+      <input id="importFile" type="file" accept="application/json">
+      <button id="importBtn" class="btn">导入备份</button>
+    </div>
+    <p class="hint">导入前会问合并还是覆盖；重复链接自动跳过。Space 版导出的 JSON 可以直接导入。</p>
+    <h2>维护</h2>
+    <div class="row">
+      <button id="checkLinksBtn" class="btn">检查失效链接</button>
+      <button id="backfillBtn" class="btn">补抓封面</button>
+    </div>
+    <p id="maintMsg" class="hint"></p>
+    <h2>访问密钥</h2>
+    <div class="row"><button id="changeKeyBtn" class="btn">更换本机保存的密钥</button></div>
+    <p class="hint">密钥只保存在这台手机的本地存储里，不会上传到别处。换密钥后要去 Cloudflare 控制台改 API_KEY。</p>
+  </section>
+
+  <nav class="bottomnav">
+    <button data-view="home" class="nav-btn active">首页</button>
+    <button data-view="tags" class="nav-btn">标签</button>
+    <button data-view="fav" class="nav-btn">收藏</button>
+    <button data-view="add" class="nav-btn">添加</button>
+    <button data-view="settings" class="nav-btn">设置</button>
+  </nav>
+</div>
+
+<!-- API key prompt -->
+<div id="keyModal" class="modal hidden">
+  <div class="modal-card">
+    <h2>输入访问密钥</h2>
+    <p class="hint">首次打开需要输入一次密钥（Cloudflare 控制台设置的 API_KEY），之后保存在这台手机的本地存储，自动带上。</p>
+    <input id="keyInput" type="password" placeholder="API 密钥" autocomplete="off">
+    <p id="keyMsg" class="hint"></p>
+    <button id="keySaveBtn" class="btn primary block">保存并进入</button>
+  </div>
+</div>
+
+<!-- Quick-hide plain page -->
+<div id="hidePage" class="hidden">
+  <p id="hideClock"></p>
+  <p class="hint">备忘：</p>
+  <textarea id="hideMemo" rows="6" placeholder="记点什么…"></textarea>
+  <button id="restoreBtn" class="btn block">恢复</button>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>
