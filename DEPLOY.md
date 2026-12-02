@@ -125,6 +125,12 @@
 
 按 SELFTEST.md 的清单逐项过一遍（打开首页、加一条链接、打分、收藏、导出再导入、检查失效链接等），有一项不通过就停下，把现象发给我。
 
+## Batch 1（2026-12-02）补充
+
+- 新增 Pages secret `COVER_SIGN_SECRET`：32 字节随机值（base64url），生产 + 预览各设一次：`npx wrangler pages secret put COVER_SIGN_SECRET --project-name link-collection`。值永不写进代码、仓库或聊天。轮换后旧签名在 ≤12h 内失效。
+- 导入改为 Dry Run 预览 → 确认 → 正式导入；`replace` 必须带 `confirmed: true`。正式 replace 前，前端会先下载一份当前库备份到本机；若 replace 后数据不对，用该备份以 replace 模式重导恢复。replace 后 id 从 1 重编号。
+- 封面改为 12 小时签名 URL；无签名访问封面返回 401；`POST /api/covers/sign`（批量补签，上限 50 个）仍要求 `x-api-key`。
+
 ## 常见报错
 
 | 现象 | 原因 / 做法 |

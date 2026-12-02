@@ -3,11 +3,17 @@
 //     favorite, watchLater, seen, seenAt, createdAt, coverBlobKey, coverUrl,
 //     coverFetchUrl, coverData? }] }
 // ?covers=1 adds coverData (base64 data URL) for links that have a cover.
-import { ok, getLinkTags, rowToLink } from "./_lib.js";
+import { ok, fail, getLinkTags, rowToLink } from "./_lib.js";
 
 export async function onRequestGet(context) {
   const { env } = context;
   const withCovers = new URL(context.request.url).searchParams.get("covers") === "1";
+  // Batch 1 (SEC-07): cover packing is capped — exporting covers for more
+  // than 200 links would buffer the whole set in memory. Split the export.
+  const countRow = await env.DB.prepare("SELECT COUNT(*) AS n FROM links").first();
+  if (withCovers && Number(countRow?.n || 0) > 200) {
+    return fail("封面打包上限 200 条，请分批导出", 400);
+  }
   const { results } = await env.DB.prepare("SELECT * FROM links ORDER BY created_at ASC, id ASC").all();
   const links = [];
   for (const row of results || []) {

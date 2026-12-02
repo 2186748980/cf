@@ -89,7 +89,7 @@ function cardEl(l) {
   const d = document.createElement("div"); d.className = "card";
   const host = (() => { try { return new URL(l.url).hostname; } catch { return ""; } })();
   d.innerHTML = `
-    ${l.cover ? `<img class="cover" src="${l.cover}" alt="" loading="lazy">` : `<div class="cover" style="display:flex;align-items:center;justify-content:center;color:var(--muted)">${host}</div>`}
+    ${l.cover ? `<img class="cover" src="${escapeHtml(l.cover)}" alt="" loading="lazy">` : `<div class="cover" style="display:flex;align-items:center;justify-content:center;color:var(--muted)">${host}</div>`}
     <button class="star ${l.favorite ? "on" : ""}" title="收藏">★</button>
     ${l.healthStatus === "dead" ? `<span class="health">已失效</span>` : l.healthStatus === "redirect" ? `<span class="health">已跳转</span>` : l.healthStatus === "unknown" ? `<span class="health">未知</span>` : ""}
     ${l.rating ? `<span class="rating-badge">★ ${l.rating}</span>` : ""}
@@ -324,10 +324,39 @@ $("#importBtn").addEventListener("click", async () => {
   try { backup = JSON.parse(text); } catch { toast("文件不是有效的 JSON"); return; }
   if (!Array.isArray(backup.links)) { toast("备份里没有 links 数组"); return; }
   const mode = confirm("点「确定」= 合并（跳过重复链接），点「取消」= 覆盖（先清空现有链接，不可撤销）") ? "merge" : "replace";
-  if (mode === "replace" && !confirm("覆盖会先清空现有全部链接，确定继续吗？")) return;
   try {
-    const r = await api("/api/import", { method: "POST", body: JSON.stringify({ mode, links: backup.links }) });
-    toast(`导入完成：${r.imported} 条，跳过 ${r.skipped} 条`);
+    // Batch 1: Dry Run preview first, then confirm, then the real import.
+    const preview = await api("/api/import", { method: "POST", body: JSON.stringify({ mode, dryRun: true, links: backup.links }) });
+    const errLines = (preview.errors || []).slice(0, 5).map((e) => `第 ${e.index + 1} 条：${e.reason}`).join("\n");
+    const warnLines = (preview.warnings || []).slice(0, 5).map((w) => `警告：${w.reason}`).join("\n");
+    if (preview.errors && preview.errors.length) {
+      toast(`校验失败 ${preview.errors.length} 条，未导入`);
+      alert(`备份校验失败，整单未导入：\n${errLines}`);
+      return;
+    }
+    const summary = `预览：共 ${preview.total} 条，将导入 ${preview.wouldImport} 条，跳过 ${preview.wouldSkip} 条` +
+      (mode === "replace" ? `，将清空现有 ${preview.currentCount} 条` : "") +
+      (warnLines ? `\n${warnLines}` : "");
+    if (!confirm(summary + "\n\n确定执行导入吗？")) return;
+    if (mode === "replace") {
+      // Replace recovery: download a backup of the CURRENT library first
+      // and keep it on this machine — if the replace goes wrong, re-import
+      // that file in replace mode to restore.
+      try {
+        const res = await fetch("/api/export", { headers: { "x-api-key": getKey() }, signal: AbortSignal.timeout(60000) });
+        const data = await res.json();
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `link-collection-before-replace-${new Date().toISOString().slice(0, 10)}.json`;
+        a.click();
+        toast("已先导出当前备份，覆盖后可用它恢复");
+      } catch { /* export is best-effort; the import still asks below */ }
+      if (!confirm("覆盖会先清空现有全部链接，确定继续吗？")) return;
+    }
+    const r = await api("/api/import", { method: "POST", body: JSON.stringify({ mode, links: backup.links, confirmed: mode === "replace", dryRunCurrentCount: preview.currentCount }) });
+    const warnMsg = (r.warnings || []).length ? `（${r.warnings.length} 条警告）` : "";
+    toast(`导入完成：${r.imported} 条，跳过 ${r.skipped} 条${warnMsg}`);
     await loadAll();
   } catch (e) { toast("导入失败：" + e.message); }
 });

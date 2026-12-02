@@ -75,7 +75,8 @@ link-collection-cloudflare/
 
 ## 访问保护
 
-- 所有 `/api/*` 要求请求头 `x-api-key` 等于环境变量 `API_KEY`，不对返回 401 JSON；密钥绝不写进前端代码、不记日志
+- 所有 `/api/*` 要求请求头 `x-api-key` 等于环境变量 `API_KEY`，不对返回 401 JSON；密钥绝不写进前端代码、不记日志。唯一例外：`GET /api/covers/<key>` 不要求请求头，改为 12 小时 HMAC 签名 URL（`?exp=&sig=`，密钥为 Pages secret `COVER_SIGN_SECRET`，与 `API_KEY` 分离）；无签名/错签/过期一律 401，`x-api-key` 请求头不能代替签名
+- 封面响应头：`cache-control: private, max-age=43200`（与签名有效期对齐，不设 `immutable`）；签名过期后，已缓存在浏览器里的图片在 `max-age` 到达前仍可能显示——过期只保证新的未授权请求拿不到图
 - 前端首次打开弹出密钥输入框，保存在本机 `localStorage`（键名 `lc_api_key`），之后自动带上；401 时重新弹出
 - 改用 Cloudflare Access 保护整个站点的方法（见 DEPLOY.md 第 6 节）：在 Cloudflare 控制台 Zero Trust → Access → Applications 里给 `link-collection.pages.dev`（或你的自定义域名）加一条应用，只允许你的邮箱登录；这样整站（包括静态页面）都要先过 Cloudflare 登录，`API_KEY` 仍可保留作为第二层。注意：Access 是整站登录，和“本机 localStorage 存密钥”是两种保护，可以只用其中一种，也可以都用
 
@@ -93,4 +94,10 @@ link-collection-cloudflare/
 
 1. **没有真实 Cloudflare 账号验证过部署**：`wrangler.toml`、`schema.sql`、Functions 路由都按官方文档写法写成，本地只做了 `node --check` 语法检查，没有跑过 `wrangler pages dev` / 真实部署，首次部署时按 DEPLOY.md 的报错逐条处理
 2. **FxTwitter / VxTwitter 是第三方免费接口**：可能随时限流、改格式或下线；代码里已做 Fx→Vx→通用抓取→手动填的四级回落，推文封面抓不到时不会阻塞保存
-3. **公网 URL 校验对域名无法做 DNS 解析**：Workers 里没有 DNS API，域名形式的内网地址（如指向 192.168.x.x 的域名）无法在校验阶段发现；依赖每次重定向后重新校验 + 超时 + 大小上限。不要把这个站点的抓取接口暴露给不可信的人
+3. **公网 URL 校验对域名无法做 DNS 解析**：Workers 里没有 DNS API，域名形式的内网地址（如指向 192.168.x.x 的域名）无法在校验阶段发现；依赖每次重定向后重新校验 + 超时 + 大小上限。不要把这个站点的抓取接口暴露给不可信的人。Batch 1 已把该风险记为残余风险（见 `docs/security-audit.md` SEC-04），不声称已解决
+
+## Batch 1（2026-12-02）新增说明
+
+- **封面签名密钥 `COVER_SIGN_SECRET`**：32 字节随机值（base64url），设为 Pages secret（生产 + 预览）：`npx wrangler pages secret put COVER_SIGN_SECRET --project-name link-collection`。轮换后旧签名在 ≤12h 内失效；未配置时签发接口 500、封面读取 401。
+- **导入流程**：先 Dry Run 预览（`dryRun: true`），再正式导入；`replace` 模式必须带 `confirmed: true`（只是防手滑，不是安全认证；安全仍靠 `x-api-key`）。正式 replace 前，前端会先下载一份当前库的导出备份到本机——若 replace 后数据不对，用该备份以 replace 模式重导即可恢复。`scripts/import-backup.mjs` 的 `--mode replace` 也需在请求体里补 `confirmed: true`，否则返回 400（脚本本身未改，需手动确认后调用）。replace 后 id 从 1 重编号，旧 id 不保留（id 无业务含义）。
+- **导入上限**：单次最多 500 条；请求体 10 MB；`atomic: true` 仅表示全部 D1 写操作在同一次 `batch()` 内完成，不覆盖 R2 上传与标签预处理；多批导入（`atomic: false`）中途失败会留下部分数据，响应如实报告 `batches` / `completedBatches`。

@@ -5,109 +5,125 @@
 export function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
   });
 }
 export function ok(data = {}) { return json({ ok: true, ...data }); }
 export function fail(message, status = 400) { return json({ ok: false, error: message }, status); }
 
 // ---------------------------------------------------------------------------
-// Public-URL validation (SSRF protection).
-// Rejects non-http(s), localhost, .local/.internal/.lan, and literal
-// private / reserved / loopback / link-local / CGNAT IPv4 and IPv6 addresses.
-// NOTE: for a hostname (not a literal IP) Workers has no DNS API, so the
-// hostname itself cannot be resolved and checked here. The redirect loop
-// below re-validates every hop by URL string, and fetches use a 10 s timeout
-// and a size cap. DNS-rebinding is therefore a residual risk; see README.md.
+// URL validation / SSRF protection lives in _url.js; _lib.js only re-exports
+// it so existing import paths (import.js, links.js, ...) do not change.
 // ---------------------------------------------------------------------------
-function ipv4Parts(host) {
-  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!m) return null;
-  const p = m.slice(1).map(Number);
-  if (p.some((n) => n > 255)) return null;
-  return p;
-}
-function isPrivateIp(host) {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "localhost") return true;
-  const v4 = ipv4Parts(h);
-  if (v4) {
-    const [a, b] = v4;
-    if (a === 10) return true; // 10/8
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12
-    if (a === 192 && b === 168) return true; // 192.168/16
-    if (a === 127) return true; // 127/8 loopback
-    if (a === 169 && b === 254) return true; // 169.254/16 link-local
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64/10 CGNAT
-    if (a === 0 || a >= 224) return true; // 0/8, multicast, reserved
-    return false;
+export {
+  validatePublicUrl, fetchWithSafeRedirects, checkImageMagic,
+  validateCoverKey, validateCoverKeyPath, isPrivateOrReservedIp,
+  extractRawHost, parseIPv4Strict, parseIPv6,
+} from "./_url.js";
+import { fetchWithSafeRedirects, checkImageMagic, validateCoverKeyPath, validatePublicUrl } from "./_url.js";
+
+// ---------------------------------------------------------------------------
+// Streaming request-body size limit (Batch 1 Rev 2).
+// NEVER read the whole body first and check the length afterwards — by then
+// an oversized body has already consumed the memory. Content-Length is only
+// an early-reject hint (it may be missing or lying); the streamed byte count
+// is authoritative. On overflow the reader is cancelled immediately.
+// Returns { ok: true, text } or { ok: false, status, reason }.
+// ---------------------------------------------------------------------------
+export async function readBodyWithLimit(request, maxBytes) {
+  const declared = Number(request.headers.get("content-length") || 0);
+  if (declared > maxBytes) return { ok: false, status: 413, reason: `请求体过大（上限 ${Math.round(maxBytes / 1024 / 1024 * 10) / 10} MB）` };
+  const reader = request.body ? request.body.getReader() : null;
+  if (!reader) return { ok: true, text: "" };
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        return { ok: false, status: 413, reason: `请求体过大（上限 ${Math.round(maxBytes / 1024 / 1024 * 10) / 10} MB）` };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, status: 400, reason: "读取请求体失败" };
   }
-  if (h.includes(":")) {
-    if (h === "::1" || h === "::") return true;
-    if (h.startsWith("fe8") || h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb")) return true; // fe80::/10
-    if (h.startsWith("fc") || h.startsWith("fd")) return true; // fc00::/7 ULA
-    if (h.startsWith("ff")) return true; // multicast
-    return false;
-  }
-  return false;
-}
-export function validatePublicUrl(raw) {
-  let u;
-  try { u = new URL(String(raw || "").trim()); } catch { return { ok: false, reason: "链接格式不正确" }; }
-  if (u.protocol !== "http:" && u.protocol !== "https:") return { ok: false, reason: "只允许 http/https 链接" };
-  const host = u.hostname.toLowerCase();
-  if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".lan")) {
-    return { ok: false, reason: "不允许抓取内网或保留地址" };
-  }
-  if (isPrivateIp(host)) return { ok: false, reason: "不允许抓取内网或保留地址" };
-  return { ok: true, url: u.toString() };
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+  return { ok: true, text: new TextDecoder().decode(buf) };
 }
 
-// Fetch with manual redirects. Every hop is re-validated with
-// validatePublicUrl. Max 5 redirects, 10 s per request, HTML cap 2 MB.
-export async function fetchPublic(rawUrl, { accept = "*/*", maxBytes = 2 * 1024 * 1024 } = {}) {
-  let current = rawUrl;
-  for (let hop = 0; hop <= 5; hop++) {
-    const v = validatePublicUrl(current);
-    if (!v.ok) return { ok: false, reason: v.reason };
-    let res;
-    try {
-      res = await fetch(v.url, {
-        method: "GET",
-        redirect: "manual",
-        headers: { accept, "user-agent": "Mozilla/5.0 (compatible; LinkCollection/1.0)" },
-        signal: AbortSignal.timeout(10000),
-      });
-    } catch (e) {
-      return { ok: false, reason: "请求失败或超时" };
-    }
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get("location");
-      if (!loc) return { ok: false, reason: "重定向地址缺失" };
-      if (hop === 5) return { ok: false, reason: "重定向次数过多" };
-      try { current = new URL(loc, v.url).toString(); } catch { return { ok: false, reason: "重定向地址无效" }; }
-      continue;
-    }
-    // Non-redirect response: read with a size cap.
-    const reader = res.body ? res.body.getReader() : null;
-    if (!reader) return { ok: false, reason: "没有返回内容" };
-    const chunks = [];
-    let total = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > maxBytes) { try { await reader.cancel(); } catch {} return { ok: false, reason: "页面过大" }; }
-        chunks.push(value);
-      }
-    } catch { return { ok: false, reason: "读取内容失败或超时" }; }
-    const buf = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
-    return { ok: true, status: res.status, headers: res.headers, finalUrl: v.url, body: buf };
+// Parse a JSON body through readBodyWithLimit. Returns the parsed object,
+// null for an empty body, or { __error: <fail Response> } — callers check
+// `body.__error` first. Oversize -> 413, malformed JSON -> 400.
+export async function readJsonBody(request, maxBytes) {
+  const r = await readBodyWithLimit(request, maxBytes);
+  if (!r.ok) return { __error: fail(r.reason, r.status) };
+  if (!r.text.trim()) return null;
+  try { return JSON.parse(r.text); } catch { return { __error: fail("请求体不是合法 JSON", 400) }; }
+}
+
+// ---------------------------------------------------------------------------
+// Cover signing (Batch 1, P1-01): HMAC-SHA256 short-lived signed URLs.
+// Signature input is the fixed string `v1|{coverKey}|{exp}`; output is
+// lowercase hex. Validity 12 h; sign requests with exp > now + 24 h are
+// refused. COVER_SIGN_SECRET is a server-only secret, never the API_KEY.
+// If the secret is not configured, signing returns null (callers answer
+// 500) and verification returns false (covers answer 401, never open).
+// ---------------------------------------------------------------------------
+const SIGN_TTL_S = 12 * 3600;
+async function hmacKey(secret) {
+  let bytes;
+  try {
+    const b64 = secret.replace(/-/g, "+").replace(/_/g, "/");
+    const pad = (4 - (b64.length % 4)) % 4;
+    const bin = atob(b64 + "=".repeat(pad));
+    bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    if (!bytes.length) throw new Error("empty");
+  } catch {
+    bytes = new TextEncoder().encode(secret);
   }
-  return { ok: false, reason: "重定向次数过多" };
+  return crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+}
+function toHex(buf) {
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+export async function signCoverUrl(env, key) {
+  const secret = env.COVER_SIGN_SECRET;
+  if (!secret || !key) return null;
+  const exp = Math.floor(Date.now() / 1000) + SIGN_TTL_S;
+  const sig = toHex(await crypto.subtle.sign("HMAC", await hmacKey(secret), new TextEncoder().encode(`v1|${key}|${exp}`)));
+  return `/api/covers/${encodeURIComponent(key)}?exp=${exp}&sig=${sig}`;
+}
+export async function verifyCoverSignature(env, key, exp, sig) {
+  const secret = env.COVER_SIGN_SECRET;
+  if (!secret || !key || !sig) return false;
+  const expNum = Number(exp);
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isInteger(expNum) || expNum <= now || expNum > now + 24 * 3600) return false;
+  if (!/^[0-9a-f]{64}$/.test(sig)) return false;
+  const expected = toHex(await crypto.subtle.sign("HMAC", await hmacKey(secret), new TextEncoder().encode(`v1|${key}|${expNum}`)));
+  if (expected.length !== sig.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ sig.charCodeAt(i);
+  return diff === 0;
+}
+
+// ---------------------------------------------------------------------------
+// Fetch with manual redirects (Batch 1: fetchPublic now delegates to the
+// shared safe loop in _url.js — one loop, no drift between callers).
+// Max 5 redirects, 10 s per hop, 30 s global, HTML cap 2 MB.
+// ---------------------------------------------------------------------------
+export async function fetchPublic(rawUrl, { accept = "*/*", maxBytes = 2 * 1024 * 1024 } = {}) {
+  return fetchWithSafeRedirects(rawUrl, { accept, maxBytes });
 }
 
 // ---------------------------------------------------------------------------
@@ -135,18 +151,18 @@ function decodeEntities(s) {
 
 // ---------------------------------------------------------------------------
 // FxTwitter / VxTwitter for x.com / twitter.com /status/ links
+// (Batch 1: manual redirects + 1 MB body cap, same safe loop.)
 // ---------------------------------------------------------------------------
 export function parseTweetUrl(rawUrl) {
   const m = String(rawUrl).match(/^(?:https?:\/\/)?(?:www\.)?(?:x\.com|twitter\.com)\/([^/]+)\/status\/(\d+)/i);
   return m ? { user: m[1], id: m[2] } : null;
 }
 async function fetchFxLike(base, user, id) {
-  const res = await fetch(`${base}/${user}/status/${id}`, {
-    headers: { accept: "application/json", "user-agent": "Mozilla/5.0 (compatible; LinkCollection/1.0)" },
-    signal: AbortSignal.timeout(10000),
+  const r = await fetchWithSafeRedirects(`${base}/${user}/status/${id}`, {
+    accept: "application/json", maxBytes: 1024 * 1024,
   });
-  if (!res.ok) return null;
-  const data = await res.json().catch(() => null);
+  if (!r.ok) return null;
+  const data = JSON.parse(new TextDecoder().decode(r.body));
   const tweet = data && (data.tweet || data);
   if (!tweet || typeof tweet !== "object") return null;
   const text = tweet.text || tweet.full_text || null;
@@ -176,28 +192,23 @@ export async function fetchTweetMetadata(rawUrl) {
 // Cover download -> R2 (stores the ORIGINAL image; no server-side resizing.
 // Workers free plan CPU is ~10 ms per request, so shrinking happens in the
 // browser before upload, see public/app.js shrinkImage()).
+// Batch 1: manual safe redirects, streaming 5 MB cap, magic-bytes check.
+// The stored extension / content type come from the magic bytes, never from
+// the Content-Type header or a data-URL declaration.
 // ---------------------------------------------------------------------------
 export async function downloadCoverToR2(env, imageUrl, referer) {
-  const v = validatePublicUrl(imageUrl);
-  if (!v.ok) return { ok: false, reason: v.reason };
-  let res;
-  try {
-    res = await fetch(v.url, {
-      headers: { accept: "image/*", referer: referer || undefined, "user-agent": "Mozilla/5.0 (compatible; LinkCollection/1.0)" },
-      signal: AbortSignal.timeout(10000),
-    });
-  } catch { return { ok: false, reason: "封面下载失败或超时" }; }
-  if (!res.ok) return { ok: false, reason: "封面下载失败" };
-  const ct = (res.headers.get("content-type") || "").toLowerCase();
-  if (!ct.startsWith("image/")) return { ok: false, reason: "封面不是图片" };
-  const len = Number(res.headers.get("content-length") || 0);
-  if (len > 5 * 1024 * 1024) return { ok: false, reason: "封面过大" };
-  const buf = new Uint8Array(await res.arrayBuffer());
-  if (buf.byteLength > 5 * 1024 * 1024) return { ok: false, reason: "封面过大" };
+  const r = await fetchWithSafeRedirects(imageUrl, { accept: "image/*", maxBytes: 5 * 1024 * 1024, referer });
+  if (!r.ok) return { ok: false, reason: r.reason || "封面下载失败" };
+  const ct = (r.headers.get("content-type") || "").toLowerCase();
+  if (ct && !ct.startsWith("image/")) return { ok: false, reason: "封面不是图片" };
+  const buf = r.body;
   if (buf.byteLength === 0) return { ok: false, reason: "封面为空" };
-  const ext = ct.includes("png") ? "png" : ct.includes("webp") ? "webp" : ct.includes("gif") ? "gif" : "jpg";
+  const magic = checkImageMagic(buf);
+  if (!magic.ok) return { ok: false, reason: "封面不是支持的图片格式" };
+  const ext = magic.format === "jpeg" ? "jpg" : magic.format;
+  const contentType = `image/${magic.format === "jpg" ? "jpeg" : magic.format}`;
   const key = `covers/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-  await env.COVERS.put(key, buf, { httpMetadata: { contentType: ct.split(";")[0] } });
+  await env.COVERS.put(key, buf, { httpMetadata: { contentType } });
   return { ok: true, coverKey: key, coverUrl: `/api/covers/${encodeURIComponent(key)}` };
 }
 
@@ -245,6 +256,15 @@ export async function fetchMetadataForUrl(env, rawUrl) {
 // ---------------------------------------------------------------------------
 // D1 helpers
 // ---------------------------------------------------------------------------
+export function chunkArray(arr, size) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
+}
+// Escape LIKE wildcards so a search term is matched literally (SEC-11).
+export function escapeLikeTerm(s) {
+  return String(s || "").replace(/[\\%_]/g, (c) => "\\" + c);
+}
 export async function getOrCreateTag(env, name) {
   const n = String(name || "").trim();
   if (!n) return null;
@@ -280,5 +300,25 @@ export function rowToLink(row, tags = []) {
     healthStatus: row.health_status || null, healthCheckedAt: row.health_checked_at || null,
     createdAt: row.created_at, tags,
   };
+}
+// Signed variant (Batch 1): the `cover` field is a 12 h HMAC-signed URL.
+// rowToLink() is unchanged — export/backup still uses the unsigned form.
+export async function rowToLinkSigned(env, row, tags = []) {
+  const link = rowToLink(row, tags);
+  if (!link) return null;
+  let key = row.cover_key || null;
+  if (!key && row.cover_url) {
+    const p = validateCoverKeyPath(row.cover_url);
+    if (p.ok) key = p.key;
+  }
+  if (key) {
+    const signed = await signCoverUrl(env, key);
+    link.cover = signed; // null when COVER_SIGN_SECRET is not configured
+  } else if (row.cover_url && !row.cover_url.startsWith("/api/covers/")) {
+    link.cover = row.cover_url; // legacy remote cover (no longer writable)
+  } else if (!key) {
+    link.cover = null;
+  }
+  return link;
 }
 export const CHINESE_TITLE_RE = /中文|国语|国产/;

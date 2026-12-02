@@ -1,6 +1,6 @@
 // GET /api/tags — all tags with counts
 // POST /api/tags — create { name }
-import { ok, fail } from "./_lib.js";
+import { ok, fail, readJsonBody } from "./_lib.js";
 
 export async function onRequestGet(context) {
   const { results } = await context.env.DB.prepare(
@@ -12,9 +12,11 @@ export async function onRequestGet(context) {
 }
 
 export async function onRequestPost(context) {
-  const body = await context.request.json().catch(() => null);
+  const body = await readJsonBody(context.request, 256 * 1024);
+  if (body && body.__error) return body.__error;
   const name = String(body && body.name || "").trim();
   if (!name) return fail("标签名不能为空");
+  if (name.length > 30) return fail("标签名最长 30 个字符");
   const existing = await context.env.DB.prepare("SELECT id, name FROM tags WHERE name = ?").bind(name).first();
   if (existing) return ok({ tag: existing });
   const r = await context.env.DB.prepare("INSERT INTO tags (name) VALUES (?)").bind(name).run();

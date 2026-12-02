@@ -1,0 +1,10 @@
+# Security headers for Pages STATIC responses only (index.html, app.js,
+# styles.css). This file does NOT apply to Pages Functions responses —
+# JSON API headers are set in functions/api/_lib.js (json()) and cover
+# headers in functions/api/covers/[key].js (Batch 1, Rev 2).
+# frame-ancestors 'none': nothing legitimately embeds this site in an
+# iframe, so all framing is blocked (clickjacking defence).
+/*:
+  Content-Security-Policy: default-src 'self'; img-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
