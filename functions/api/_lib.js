@@ -12,7 +12,7 @@ export function json(data, status = 200) {
     },
   });
 }
-export function ok(data = {}) { return json({ ok: true, ...data }); }
+export function ok(data = {}, status = 200) { return json({ ok: true, ...data }, status); }
 export function fail(message, status = 400) { return json({ ok: false, error: message }, status); }
 
 // ---------------------------------------------------------------------------

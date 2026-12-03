@@ -101,3 +101,13 @@ link-collection-cloudflare/
 - **封面签名密钥 `COVER_SIGN_SECRET`**：32 字节随机值（base64url），设为 Pages secret（生产 + 预览）：`npx wrangler pages secret put COVER_SIGN_SECRET --project-name link-collection`。轮换后旧签名在 ≤12h 内失效；未配置时签发接口 500、封面读取 401。
 - **导入流程**：先 Dry Run 预览（`dryRun: true`），再正式导入；`replace` 模式必须带 `confirmed: true`（只是防手滑，不是安全认证；安全仍靠 `x-api-key`）。正式 replace 前，前端会先下载一份当前库的导出备份到本机——若 replace 后数据不对，用该备份以 replace 模式重导即可恢复。`scripts/import-backup.mjs` 的 `--mode replace` 也需在请求体里补 `confirmed: true`，否则返回 400（脚本本身未改，需手动确认后调用）。replace 后 id 从 1 重编号，旧 id 不保留（id 无业务含义）。
 - **导入上限**：单次最多 500 条；请求体 10 MB；`atomic: true` 仅表示全部 D1 写操作在同一次 `batch()` 内完成，不覆盖 R2 上传与标签预处理；多批导入（`atomic: false`）中途失败会留下部分数据，响应如实报告 `batches` / `completedBatches`。
+
+## Batch 2–5（2026-12-03）与当前部署状态
+
+- **已上线**：https://link-collection-b7w.pages.dev/（GitHub 仓库 2186748980/cf，推 `main` 即自动部署）。库 26 条，标签 中出 26 / 中文对白 3 / 素人 7。上面「不确定」一节第 1 条（“没有真实 Cloudflare 账号验证过部署”）已过时：已在真实账号部署并逐项验证通过，见 `docs/deployment-guide.md` 的部署后验证清单。
+- **测试**（零新依赖，全用 Node 自带 runner，合成数据，永不连生产）：
+  - `npm test` —— 离线套件 151 个（API / 安全 / 数据一致性 / Batch 1–3 单元 / 故障注入 / 前端）
+  - `npm run test:integration` —— 本地 `wrangler pages dev --local` live 套件 291 个检查（需先建本地表，见 `tests/integration/README.md`）
+  - 完整结果见 `docs/test-report.md`
+- **部署前检查**：`npm run predeploy`（语法 + 全量测试 + 配置/schema 校验 + 敏感信息扫描，任一失败即退出 1）。每次推送前先备份生产库，流程与回滚见 `docs/deployment-guide.md`；五批改动总览见 `docs/optimization-report.md`。
+- **已知遗留**：线上孤儿封面 `covers/1796211463428-7ks7s5.jpg`（67,191 字节，确实无人引用，**未删除**，需人工决策）；`check-links.js` 仍是串行探测，记为后续项。

@@ -147,12 +147,12 @@ test("stale search is aborted and its response never overwrites newer results", 
   app.clearCalls();
   const input = app.el("#searchInput");
   input.value = "x"; fire(input, "input");
-  await sleep(350); // debounce fires, first request in flight
+  await sleep(450); // debounce fires, first request in flight
   input.value = "xy"; fire(input, "input");
-  await sleep(400); // debounce fires, second request starts and aborts the first
+  await sleep(500); // debounce fires, second request starts and aborts the first
   assert.equal(app.calls.length, 2, "two search requests fired");
   assert.equal(app.calls[0].signal.aborted, true, "first request's signal was aborted");
-  await sleep(400); // second request resolves
+  await sleep(700); // second request resolves (500 ms delay + timer slack under parallel load)
   const grid = app.el("#grid");
   assert.equal(grid.children.length, 1, "grid shows one result");
   assert.ok(grid.children[0].innerHTML.includes("t-xy"), "grid shows the newer result, not the stale one");

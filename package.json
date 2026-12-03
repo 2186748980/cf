@@ -1,0 +1,16 @@
+{
+  "description": "Personal link collection (Cloudflare Pages + D1 + R2). Zero npm dependencies.",
+  "engines": {
+    "node": ">=22"
+  },
+  "name": "link-collection",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler pages dev --local --port 8789",
+    "predeploy": "node scripts/predeploy-check.mjs",
+    "test": "node --test \"tests/*.test.mjs\"",
+    "test:integration": "node tests/integration/batch1-live.mjs && node tests/integration/batch2-live.mjs && node tests/integration/batch3-live.mjs"
+  },
+  "type": "module",
+  "version": "1.5.0"
+}
