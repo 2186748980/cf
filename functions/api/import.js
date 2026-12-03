@@ -8,9 +8,13 @@
 //            are recreated). replace requires confirmed: true and a prior
 //            Dry Run; ids are re-numbered from 1 (ids carry no meaning).
 // - coverData (base64 data URL) is uploaded to R2 and stored.
-// - coverBlobKey / coverFetchUrl from the old Space are "./blobs/..." paths
-//   that do NOT exist on this host, so they are NOT fetched and NOT stored;
-//   those links get no cover here — run 补抓封面 afterwards.
+// - coverBlobKey / coverUrl from THIS site's own export are real R2 keys:
+//   when the object still exists in R2 (checked with COVERS.head at
+//   import time) the cover is restored as-is, so an export -> replace
+//   round-trip is lossless. A key that fails validation (e.g. the old
+//   Space "./blobs/..." paths) or is missing from R2 is skipped with a
+//   warning and the link is imported without a cover — run 补抓封面
+//   afterwards. coverData still wins when both are present.
 //
 // Pipeline (Batch 1, Rev 2): streaming body limit (10 MB) -> full
 // pre-validation (no writes) -> Dry Run (compute only) -> confirmed gate
@@ -23,7 +27,7 @@
 // by the Batch 3 orphan sweep, never auto-deleted here).
 // `confirmed: true` is only a mis-operation guard, NOT a security control;
 // security still rests entirely on x-api-key.
-import { ok, fail, json, validatePublicUrl, readBodyWithLimit, chunkArray, checkImageMagic, EXPORT_FORMAT_VERSION } from "./_lib.js";
+import { ok, fail, json, validatePublicUrl, readBodyWithLimit, chunkArray, checkImageMagic, EXPORT_FORMAT_VERSION, validateCoverKey, validateCoverKeyPath } from "./_lib.js";
 
 const MAX_LINKS = 500;
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -136,11 +140,27 @@ function preValidate(rawLinks) {
         }
       }
     }
+    // Own-site backup round-trip: a coverBlobKey (or site-local coverUrl)
+    // that validates as a real R2 key is restored if the object still
+    // exists in R2 (checked at execution time, not here — preValidate
+    // does no I/O). Old Space "./blobs/..." paths and remote URLs are
+    // silently ignored, exactly as before. coverData still wins.
+    let existingCoverKey = null;
+    if (!cover && typeof item.coverBlobKey === "string" && item.coverBlobKey.startsWith("covers/")) {
+      const k = validateCoverKey(item.coverBlobKey);
+      if (k.ok) existingCoverKey = k.key;
+      else warnings.push({ index, url, reason: "备份里的封面地址不正确，已跳过封面" });
+    }
+    if (!cover && !existingCoverKey && typeof item.coverUrl === "string" && item.coverUrl.startsWith("/api/covers/")) {
+      const p = validateCoverKeyPath(item.coverUrl);
+      if (p.ok) existingCoverKey = p.key;
+      else warnings.push({ index, url, reason: "备份里的封面地址不正确，已跳过封面" });
+    }
     items.push({
       index, url, title, note, tags, rating,
       favorite: item.favorite ? 1 : 0, watchLater: item.watchLater ? 1 : 0,
       seen: item.seen ? 1 : 0, seenAt, createdAt: createdAt || new Date().toISOString(),
-      cover,
+      cover, existingCoverKey,
     });
   });
   return { items, errors, warnings, skippedDupes };
@@ -311,6 +331,22 @@ export async function onRequestPost(context) {
   // is reported in orphanCoverKeys.
   const uploadedCoverKeys = [];
   for (const it of toImport) {
+    // Restore an own-site backup cover: the R2 object is re-linked, never
+    // re-uploaded (no duplicate bytes, no new orphan on failure).
+    if (!it.cover && it.existingCoverKey) {
+      try {
+        const head = await env.COVERS.head(it.existingCoverKey);
+        if (head) {
+          it.coverKey = it.existingCoverKey;
+          it.coverUrl = `/api/covers/${encodeURIComponent(it.existingCoverKey)}`;
+        } else {
+          runWarnings.push({ index: it.index, url: it.url, reason: "备份里的封面在 R2 中不存在，已导入无封面版本" });
+        }
+      } catch {
+        runWarnings.push({ index: it.index, url: it.url, reason: "备份里的封面校验失败，已导入无封面版本" });
+      }
+      continue;
+    }
     if (!it.cover) continue;
     const ext = it.cover.format === "jpeg" ? "jpg" : it.cover.format;
     const key = `covers/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;

@@ -250,3 +250,88 @@ test("DATA consistency: PATCH cover replace recycles the old file only when unre
   assert.ok(!env._covers.has("covers/1700000000001-abc1.jpg"));
   assert.ok(env._covers.has("covers/1796000000000-new.jpg"), "shared new cover survives both patches");
 });
+
+// ---- import cover restore (hotfix: own-site backup round-trip) ------------
+test("DATA import: coverBlobKey pointing at an existing R2 object is restored, not re-uploaded", async () => {
+  const env = makeEnv({ seed: false });
+  putCover(env, "covers/1700000000001-abc1.jpg", 100, PNG_BYTES);
+  const link = makeImportLink(3001, { tags: ["中出"] });
+  link.coverBlobKey = "covers/1700000000001-abc1.jpg";
+  link.coverUrl = "/api/covers/covers%2F1700000000001-abc1.jpg";
+  const run = await readJson(await importPost(getCtx(env, `${BASE}/api/import`, {
+    method: "POST", body: { mode: "merge", links: [link] },
+  })));
+  assert.equal(run.ok, true);
+  assert.equal(run.imported, 1);
+  const listed = (await readJson(await listGet(getCtx(env, `${BASE}/api/links`)))).links;
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].coverBlobKey, "covers/1700000000001-abc1.jpg");
+  assert.equal(env._covers.size, 1, "no duplicate upload for a restored cover");
+});
+
+test("DATA import: coverBlobKey missing from R2 imports coverless with a warning", async () => {
+  const env = makeEnv({ seed: false });
+  const link = makeImportLink(3002, { tags: ["中出"] });
+  link.coverBlobKey = "covers/1700000000009-abc9.jpg"; // never put into mocked R2
+  const run = await readJson(await importPost(getCtx(env, `${BASE}/api/import`, {
+    method: "POST", body: { mode: "merge", links: [link] },
+  })));
+  assert.equal(run.ok, true);
+  assert.equal(run.imported, 1);
+  assert.ok(run.warnings.some((w) => w.reason.includes("R2 中不存在")));
+  const listed = (await readJson(await listGet(getCtx(env, `${BASE}/api/links`)))).links;
+  assert.equal(listed[0].coverBlobKey, null);
+});
+
+test("DATA import: old Space cover keys are attempted as R2 restores, warn when missing, link still imports coverless", async () => {
+  const env = makeEnv({ seed: false });
+  const link = makeImportLink(3003, { tags: ["中出"] });
+  // Real old-Space shape: a covers/... key (indistinguishable from a
+  // site-local key) plus a ./blobs/... fetch URL. The key is attempted
+  // as an R2 restore; it is absent from mocked R2, so the link lands
+  // coverless with a warning — never a hard failure.
+  link.coverBlobKey = "covers/1796039045402-6g2qexbl.jpg";
+  link.coverFetchUrl = "./blobs/Y292ZXJzLzE3OTYwMzkwNDU0MDItNmcycWV4YmwuanBn";
+  const run = await readJson(await importPost(getCtx(env, `${BASE}/api/import`, {
+    method: "POST", body: { mode: "merge", links: [link] },
+  })));
+  assert.equal(run.ok, true);
+  assert.equal(run.imported, 1);
+  assert.ok(run.warnings.some((w) => w.reason.includes("R2 中不存在")));
+  const listed = (await readJson(await listGet(getCtx(env, `${BASE}/api/links`)))).links;
+  assert.equal(listed[0].coverBlobKey, null);
+});
+
+test("DATA import: non-local cover paths (./blobs/...) are silently ignored", async () => {
+  const env = makeEnv({ seed: false });
+  const link = makeImportLink(3004, { tags: ["中出"] });
+  link.coverBlobKey = "./blobs/Y292ZXJzLzE3OTYwMzkwNDU0MDItNmcycWV4YmwuanBn";
+  const run = await readJson(await importPost(getCtx(env, `${BASE}/api/import`, {
+    method: "POST", body: { mode: "merge", links: [link] },
+  })));
+  assert.equal(run.ok, true);
+  assert.equal(run.imported, 1);
+  assert.ok(!run.warnings.some((w) => w.reason.includes("封面")));
+  const listed = (await readJson(await listGet(getCtx(env, `${BASE}/api/links`)))).links;
+  assert.equal(listed[0].coverBlobKey, null);
+});
+
+test("DATA import: export (no covers=1) -> replace round-trip preserves all covers", async () => {
+  const env = makeEnv(); // seeded: covers on the 3 Chinese links
+  for (let i = 1; i <= 3; i++) putCover(env, `covers/170000000000${i}-abc${i}.jpg`, 100, PNG_BYTES);
+  const exported = await readJson(await exportGet(getCtx(env, `${BASE}/api/export`)));
+  assert.equal(exported.links.length, 26);
+  const env2 = makeEnv({ seed: false });
+  for (const [k, v] of env._covers) env2._covers.set(k, v); // same R2 objects
+  const run = await readJson(await importPost(getCtx(env2, `${BASE}/api/import`, {
+    method: "POST", body: { mode: "replace", confirmed: true, links: exported.links },
+  })));
+  assert.equal(run.ok, true);
+  assert.equal(run.imported, 26);
+  const listed = (await readJson(await listGet(getCtx(env2, `${BASE}/api/links`)))).links;
+  assert.equal(listed.filter((l) => l.coverBlobKey).length, 3);
+  assert.deepEqual(
+    listed.filter((l) => l.coverBlobKey).map((l) => l.coverBlobKey).sort(),
+    ["covers/1700000000001-abc1.jpg", "covers/1700000000002-abc2.jpg", "covers/1700000000003-abc3.jpg"]
+  );
+});
