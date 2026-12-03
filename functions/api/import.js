@@ -23,7 +23,7 @@
 // by the Batch 3 orphan sweep, never auto-deleted here).
 // `confirmed: true` is only a mis-operation guard, NOT a security control;
 // security still rests entirely on x-api-key.
-import { ok, fail, json, validatePublicUrl, readBodyWithLimit, chunkArray, checkImageMagic } from "./_lib.js";
+import { ok, fail, json, validatePublicUrl, readBodyWithLimit, chunkArray, checkImageMagic, EXPORT_FORMAT_VERSION } from "./_lib.js";
 
 const MAX_LINKS = 500;
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -238,6 +238,12 @@ export async function onRequestPost(context) {
   let body;
   try { body = JSON.parse(raw.text); } catch { return fail("备份文件不是合法 JSON"); }
   if (!body || !Array.isArray(body.links)) return fail("备份文件里没有 links 数组");
+  // Batch 3 (P2-06): version gate. No version field = pre-Batch 3 /
+  // Space export, accepted as version 1. A newer version is rejected
+  // loudly instead of silently mis-importing a format we don't know.
+  if (body.version !== undefined && body.version !== null && body.version !== EXPORT_FORMAT_VERSION) {
+    return fail(`备份格式版本 ${body.version} 不支持（当前支持版本 ${EXPORT_FORMAT_VERSION}），请用新版导出重新备份`, 400);
+  }
   if (body.links.length > MAX_LINKS) return fail(`一次最多导入 ${MAX_LINKS} 条，请分批导入`);
   const mode = body.mode === "replace" ? "replace" : "merge";
   const dryRun = body.dryRun === true;

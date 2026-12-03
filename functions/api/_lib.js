@@ -398,3 +398,33 @@ export async function rowToLinkSigned(env, row, tags = []) {
   return link;
 }
 export const CHINESE_TITLE_RE = /中文|国语|国产/;
+
+// ---------------------------------------------------------------------------
+// Backup format version (Batch 3, P2-06). Export stamps this version;
+// import accepts exports with no version (pre-Batch 3 / Space format)
+// and version 1, and rejects anything newer so a future format change
+// fails loudly instead of silently mis-importing.
+// ---------------------------------------------------------------------------
+export const EXPORT_FORMAT_VERSION = 1;
+
+// ---------------------------------------------------------------------------
+// Old-cover recycling (Batch 3). Delete an R2 object ONLY when no link
+// still references it — callers invoke this AFTER the D1 row has been
+// updated, so the check sees the new state. `excludeLinkId` is the link
+// whose cover just changed (it may still reference the key when the
+// caller re-set the same cover — callers skip that case, this is
+// belt-and-braces). Returns true only when the object was deleted.
+// A leftover file is harmless (the orphan sweep reports it), so a
+// delete failure never throws — the caller's request still succeeds.
+// ---------------------------------------------------------------------------
+export async function recycleCoverIfUnreferenced(env, oldKey, excludeLinkId) {
+  if (!oldKey) return false;
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM links WHERE cover_key = ? AND id != ?"
+  ).bind(oldKey, excludeLinkId).first();
+  if (Number(row?.n || 0) > 0) return false; // still referenced elsewhere
+  try {
+    await env.COVERS.delete(oldKey);
+    return true;
+  } catch { return false; }
+}

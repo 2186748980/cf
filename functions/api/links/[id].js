@@ -11,6 +11,10 @@
 // applies the single UPDATE + the tag replacement in ONE batch() —
 // a bad field can no longer leave half the changes written (DB-02).
 // Related entries use one batched tag query instead of one per row.
+// Batch 3: after a successful cover change, the OLD R2 file is deleted
+// ONLY if no other link still references it (recycleCoverIfUnreferenced
+// re-checks D1 after the D1 write lands); re-setting the same key never
+// deletes anything. DELETE still leaves cover blobs in place.
 // DELETE removes link_tags explicitly in the same batch as the link row:
 // D1 enforces foreign keys including ON DELETE CASCADE (RV-01, see
 // schema.sql), so the explicit delete is belt-and-braces — it deletes
@@ -19,7 +23,7 @@
 import {
   ok, fail, getLinkTags, rowToLinkSigned, rowsToLinksSigned,
   ensureTagIds, buildLinkTagStatements, downloadCoverToR2,
-  readJsonBody, validateCoverKey,
+  readJsonBody, validateCoverKey, recycleCoverIfUnreferenced,
 } from "../_lib.js";
 
 async function load(env, id) {
@@ -92,9 +96,14 @@ export async function onRequestPatch(context) {
   // joint transaction, so if the batch below failed the new cover file
   // would be an orphan (harmless, Batch 3 orphan sweep; same honest
   // boundary as import.js).
+  // newCoverKey tracks what the cover becomes (null = cleared, undefined
+  // = untouched) so the old file can be recycled after the D1 write
+  // lands (Batch 3: only when unreferenced, see Phase 4).
+  let newCoverKey;
   if (body.coverKey !== undefined || body.coverImageUrl !== undefined) {
     if (body.coverKey === null && body.coverImageUrl === undefined) {
       sets.push("cover_key = NULL", "cover_url = NULL");
+      newCoverKey = null;
     } else if (typeof body.coverKey === "string" && body.coverKey.trim()) {
       const k = validateCoverKey(body.coverKey.trim());
       if (!k.ok) return fail("封面地址不正确");
@@ -102,11 +111,13 @@ export async function onRequestPatch(context) {
       if (!obj) return fail("封面文件不存在，请先上传");
       sets.push("cover_key = ?", "cover_url = ?");
       binds.push(k.key, `/api/covers/${encodeURIComponent(k.key)}`);
+      newCoverKey = k.key;
     } else if (typeof body.coverImageUrl === "string" && body.coverImageUrl.trim()) {
       const d = await downloadCoverToR2(env, body.coverImageUrl.trim(), row.url);
       if (!d.ok) return fail("封面下载失败：" + d.reason);
       sets.push("cover_key = ?", "cover_url = ?");
       binds.push(d.coverKey, d.coverUrl);
+      newCoverKey = d.coverKey;
     }
   }
 
@@ -135,7 +146,20 @@ export async function onRequestPatch(context) {
       return fail("修改失败，请稍后重试", 500);
     }
   }
-  return ok({ link: await load(env, id) });
+  // Phase 4 — recycle the OLD cover file (Batch 3), ONLY after the D1
+  // batch above landed, and ONLY when no other link still references
+  // it (recycleCoverIfUnreferenced re-checks D1 first). Re-setting the
+  // same key is not a change, so the old file is the live cover and
+  // must never be deleted. A failed delete leaves a harmless orphan
+  // (reported by /api/orphans) and never fails this request.
+  let oldCoverRecycled;
+  const oldCoverKey = row.cover_key || null;
+  if (newCoverKey !== undefined && oldCoverKey && oldCoverKey !== newCoverKey) {
+    oldCoverRecycled = await recycleCoverIfUnreferenced(env, oldCoverKey, id);
+  }
+  const out = { link: await load(env, id) };
+  if (oldCoverRecycled !== undefined) out.oldCoverRecycled = oldCoverRecycled;
+  return ok(out);
 }
 
 export async function onRequestDelete(context) {

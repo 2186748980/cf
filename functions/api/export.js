@@ -1,9 +1,21 @@
 // GET /api/export — backup in the Space export format:
-//   { exportedAt, links: [{ url, title, tags: [names], rating, note,
-//     favorite, watchLater, seen, seenAt, createdAt, coverBlobKey, coverUrl,
-//     coverFetchUrl, coverData? }] }
+//   { format, version, exportedAt, total,
+//     links: [{ url, title, tags: [names], rating, note,
+//       favorite, watchLater, seen, seenAt, createdAt, coverBlobKey, coverUrl,
+//       coverFetchUrl, coverData? }] }
 // ?covers=1 adds coverData (base64 data URL) for links that have a cover.
-import { ok, fail, getTagsForLinks, rowToLink } from "./_lib.js";
+//
+// Batch 3 (P2-06): the export carries a format version (1) so a future
+// format change can be detected on import instead of silently
+// mis-importing; exports without a version field (pre-Batch 3 / Space)
+// still import fine. D1 reads are paginated in chunks of 100 rows
+// (LIMIT/OFFSET) instead of one unbounded SELECT, so a large library
+// does not blow the response; the tag fetch stays one batched query
+// (Batch 2, DB-01) and the response contract for the current library
+// is unchanged apart from the three added top-level fields.
+import { ok, fail, getTagsForLinks, rowToLink, EXPORT_FORMAT_VERSION } from "./_lib.js";
+
+const EXPORT_PAGE_SIZE = 100;
 
 export async function onRequestGet(context) {
   const { env } = context;
@@ -11,16 +23,26 @@ export async function onRequestGet(context) {
   // Batch 1 (SEC-07): cover packing is capped — exporting covers for more
   // than 200 links would buffer the whole set in memory. Split the export.
   const countRow = await env.DB.prepare("SELECT COUNT(*) AS n FROM links").first();
-  if (withCovers && Number(countRow?.n || 0) > 200) {
+  const total = Number(countRow?.n || 0);
+  if (withCovers && total > 200) {
     return fail("封面打包上限 200 条，请分批导出", 400);
   }
-  const { results } = await env.DB.prepare("SELECT * FROM links ORDER BY created_at ASC, id ASC").all();
+  // Paginated D1 reads: 100 rows per page, in stable created_at/id order.
+  // The page loop re-reads `total` rows at most; a concurrent insert
+  // mid-export can shift OFFSET windows by one row, which is acceptable
+  // for a backup (the count above is a snapshot, not a transaction).
+  const rows = [];
+  for (let offset = 0; offset < total; offset += EXPORT_PAGE_SIZE) {
+    const { results } = await env.DB.prepare(
+      "SELECT * FROM links ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?"
+    ).bind(EXPORT_PAGE_SIZE, offset).all();
+    if (!results || !results.length) break;
+    rows.push(...results);
+  }
   // Batch 2 (DB-01): tags in ONE batched query, not one per row.
-  // Export is 3 D1 reads (count + links + tags) however many links
-  // there are — was 2 + N before.
-  const tagsByLink = await getTagsForLinks(env, (results || []).map((r) => r.id));
+  const tagsByLink = await getTagsForLinks(env, rows.map((r) => r.id));
   const links = [];
-  for (const row of results || []) {
+  for (const row of rows) {
     const tags = tagsByLink.get(row.id) || [];
     const l = rowToLink(row, tags);
     const out = {
@@ -41,5 +63,11 @@ export async function onRequestGet(context) {
     }
     links.push(out);
   }
-  return ok({ exportedAt: new Date().toISOString(), links });
+  return ok({
+    format: "link-collection-backup",
+    version: EXPORT_FORMAT_VERSION,
+    exportedAt: new Date().toISOString(),
+    total,
+    links,
+  });
 }

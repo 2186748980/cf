@@ -366,9 +366,41 @@ $("#checkLinksBtn").addEventListener("click", async () => {
   catch (e) { $("#maintMsg").textContent = "检查失败：" + e.message; }
 });
 $("#backfillBtn").addEventListener("click", async () => {
-  $("#maintMsg").textContent = "正在补抓封面…";
-  try { const r = await api("/api/backfill-covers", { method: "POST", body: JSON.stringify({}) }); $("#maintMsg").textContent = `补抓完成：尝试 ${r.attempted} 条，成功 ${r.filled} 条，失败 ${r.failed.length} 条`; await loadAll(); }
-  catch (e) { $("#maintMsg").textContent = "补抓失败：" + e.message; }
+  // Batch 3: backfill runs in bounded batches of 10 with a server-side
+  // resume cursor; loop here until the server says there is nothing
+  // left (max 20 batches), updating progress after each batch. A batch
+  // that fills nothing and still has failures stops the loop — those
+  // links stay coverless and are retried by the next manual run.
+  let afterId = 0, filled = 0, failed = 0, skipped = 0, attempted = 0, batches = 0;
+  try {
+    for (;;) {
+      const r = await api("/api/backfill-covers", { method: "POST", body: JSON.stringify({ afterId }) });
+      batches++;
+      attempted += r.attempted; filled += r.filled; failed += r.failed.length; skipped += r.skipped;
+      $("#maintMsg").textContent = `补抓进行中：第 ${batches} 批，已尝试 ${attempted} 条，成功 ${filled} 条，失败 ${failed} 条，剩余 ${r.remainingMissing} 条…`;
+      if (!r.hasMore || batches >= 20) break;
+      if (r.attempted === 0) break;
+      if (r.filled === 0 && r.failed.length > 0 && !r.hasMore) break;
+      afterId = r.nextCursor;
+      if (r.filled === 0 && r.failed.length === r.attempted && r.attempted > 0) break; // no progress: stop, retry manually later
+    }
+    $("#maintMsg").textContent = `补抓完成：共 ${batches} 批，尝试 ${attempted} 条，成功 ${filled} 条，跳过（无封面）${skipped} 条，失败 ${failed} 条`;
+    await loadAll();
+  } catch (e) { $("#maintMsg").textContent = "补抓失败：" + e.message; }
+});
+$("#orphanBtn").addEventListener("click", async () => {
+  // Batch 3: orphan report is READ-ONLY — it only lists R2 objects no
+  // link references (and D1 references whose R2 object is missing).
+  // Nothing is deleted by this check, or by any button in the app.
+  $("#orphanMsg").textContent = "正在巡检孤儿封面…";
+  try {
+    const r = await api("/api/orphans");
+    const size = r.orphanTotalSize >= 1024 * 1024 ? `${(r.orphanTotalSize / 1024 / 1024).toFixed(1)} MB` : `${Math.round(r.orphanTotalSize / 1024)} KB`;
+    let msg = `巡检完成：R2 共 ${r.r2Count} 个文件，被引用 ${r.referencedCount} 个，孤儿 ${r.orphanCount} 个（${size}），缺失引用 ${r.missingCount} 个`;
+    if (r.orphanCount > 0) msg += "。孤儿文件未删除，仅列出供人工确认：" + r.orphans.slice(0, 5).map((o) => o.key).join("、") + (r.orphanCount > 5 ? ` 等 ${r.orphanCount} 个` : "");
+    if (r.missingCount > 0) msg += "。缺失封面的链接：" + r.missing.slice(0, 5).map((m) => `#${m.linkId}`).join("、");
+    $("#orphanMsg").textContent = msg;
+  } catch (e) { $("#orphanMsg").textContent = "巡检失败：" + e.message; }
 });
 
 // ---------------- quick hide ----------------
