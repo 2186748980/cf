@@ -3,7 +3,12 @@
 // Batch 1 (BUG-01): the Chinese filter moved into SQL WHERE and sampling
 // happens after filtering (LIMIT 1), so a filtered random pick can no
 // longer return a false 404 when matching entries exist.
-import { ok, fail, getLinkTags, rowToLinkSigned } from "./_lib.js";
+// Batch 2 (PERF-02): ORDER BY RANDOM() is gone. The pick is COUNT +
+// random offset: count the matches, pick a uniform random offset, fetch
+// that one row (ORDER BY id so the offset is stable). The filter stays
+// inside WHERE in both queries — never sample-then-filter — so a match
+// that exists can always be picked and 404 still means "no match".
+import { ok, fail, rowsToLinksSigned } from "./_lib.js";
 
 const CHINESE_SQL = `(EXISTS (
     SELECT 1 FROM link_tags lt JOIN tags t ON t.id = lt.tag_id
@@ -23,9 +28,15 @@ export async function onRequestGet(context) {
     binds.push(...tagIds, tagIds.length);
   }
   if (chinese) where.push(CHINESE_SQL);
-  const sql = `SELECT l.* FROM links l ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY RANDOM() LIMIT 1`;
-  const { results } = await env.DB.prepare(sql).bind(...binds).all();
+  const whereSql = where.length ? "WHERE " + where.join(" AND ") : "";
+  const countRow = await env.DB.prepare(`SELECT COUNT(*) AS n FROM links l ${whereSql}`).bind(...binds).first();
+  const n = Number(countRow?.n || 0);
+  if (n === 0) return fail("当前筛选下没有条目", 404);
+  const offset = Math.floor(Math.random() * n);
+  const { results } = await env.DB.prepare(
+    `SELECT l.* FROM links l ${whereSql} ORDER BY l.id LIMIT 1 OFFSET ?`
+  ).bind(...binds, offset).all();
   if (!results || !results.length) return fail("当前筛选下没有条目", 404);
-  const row = results[0];
-  return ok({ link: await rowToLinkSigned(env, row, await getLinkTags(env, row.id)) });
+  const links = await rowsToLinksSigned(env, results);
+  return ok({ link: links[0] });
 }

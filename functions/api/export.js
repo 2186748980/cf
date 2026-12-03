@@ -3,7 +3,7 @@
 //     favorite, watchLater, seen, seenAt, createdAt, coverBlobKey, coverUrl,
 //     coverFetchUrl, coverData? }] }
 // ?covers=1 adds coverData (base64 data URL) for links that have a cover.
-import { ok, fail, getLinkTags, rowToLink } from "./_lib.js";
+import { ok, fail, getTagsForLinks, rowToLink } from "./_lib.js";
 
 export async function onRequestGet(context) {
   const { env } = context;
@@ -15,9 +15,13 @@ export async function onRequestGet(context) {
     return fail("封面打包上限 200 条，请分批导出", 400);
   }
   const { results } = await env.DB.prepare("SELECT * FROM links ORDER BY created_at ASC, id ASC").all();
+  // Batch 2 (DB-01): tags in ONE batched query, not one per row.
+  // Export is 3 D1 reads (count + links + tags) however many links
+  // there are — was 2 + N before.
+  const tagsByLink = await getTagsForLinks(env, (results || []).map((r) => r.id));
   const links = [];
   for (const row of results || []) {
-    const tags = await getLinkTags(env, row.id);
+    const tags = tagsByLink.get(row.id) || [];
     const l = rowToLink(row, tags);
     const out = {
       url: l.url, title: l.title, tags: l.tags.map((t) => t.name),

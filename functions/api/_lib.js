@@ -270,16 +270,63 @@ export async function getOrCreateTag(env, name) {
   if (!n) return null;
   let row = await env.DB.prepare("SELECT id, name FROM tags WHERE name = ?").bind(n).first();
   if (row) return row;
-  const r = await env.DB.prepare("INSERT INTO tags (name) VALUES (?)").bind(n).run();
-  return { id: r.meta.last_row_id, name: n };
+  // INSERT OR IGNORE + re-SELECT: two concurrent creates of the same new
+  // tag no longer surface as a 500 (same duplicate-race class as DB-04).
+  await env.DB.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)").bind(n).run();
+  row = await env.DB.prepare("SELECT id, name FROM tags WHERE name = ?").bind(n).first();
+  return row || null;
+}
+// Resolve tag names to ids, creating missing tags. Batched: one SELECT per
+// 100-name chunk, one INSERT OR IGNORE batch for the missing names, then
+// one re-SELECT per chunk (same pattern as import.js ensureTags — kept
+// separate so Batch 1's tested import path stays untouched).
+// The tags table is a shared dictionary: a tag created here but never
+// referenced (e.g. the caller's main batch later fails) is harmless, so
+// these writes are NOT part of the caller's atomic batch — same honest
+// boundary as import.js (R-07).
+export async function ensureTagIds(env, names) {
+  const unique = [...new Set((names || []).map((t) => String(t).trim()).filter(Boolean))];
+  const idByName = new Map();
+  if (!unique.length) return idByName;
+  const selectChunk = async (chunk) => {
+    const sql = `SELECT id, name FROM tags WHERE name IN (${chunk.map(() => "?").join(",")})`;
+    const { results } = await env.DB.prepare(sql).bind(...chunk).all();
+    for (const r of results || []) idByName.set(r.name, r.id);
+  };
+  for (const chunk of chunkArray(unique, 100)) await selectChunk(chunk);
+  const missing = unique.filter((n) => !idByName.has(n));
+  if (missing.length) {
+    const stmts = [];
+    for (const chunk of chunkArray(missing, 100)) { // 1 param per row
+      stmts.push(env.DB.prepare(`INSERT OR IGNORE INTO tags (name) VALUES ${chunk.map(() => "(?)").join(",")}`).bind(...chunk));
+    }
+    await env.DB.batch(stmts);
+    for (const chunk of chunkArray(missing, 100)) await selectChunk(chunk);
+  }
+  return idByName;
+}
+// Prepared statements that replace one link's tag rows: DELETE the old
+// rows, then multi-row INSERT OR IGNORE (2 params per row, ≤ 50 rows per
+// statement, keeping each statement ≤ 100 bound params per Rev 2 rule
+// 2.4a). The caller runs these inside its own batch() together with the
+// link row write, so the tag replacement is atomic with the link write.
+export function buildLinkTagStatements(env, linkId, tagIds) {
+  const stmts = [env.DB.prepare("DELETE FROM link_tags WHERE link_id = ?").bind(linkId)];
+  const ids = [...new Set((tagIds || []).filter((x) => x != null))];
+  for (const chunk of chunkArray(ids, 50)) {
+    const binds = [];
+    const rows = chunk.map((tagId) => { binds.push(linkId, tagId); return "(?, ?)"; });
+    stmts.push(env.DB.prepare(`INSERT OR IGNORE INTO link_tags (link_id, tag_id) VALUES ${rows.join(",")}`).bind(...binds));
+  }
+  return stmts;
 }
 export async function setLinkTags(env, linkId, tagNames) {
-  await env.DB.prepare("DELETE FROM link_tags WHERE link_id = ?").bind(linkId).run();
   const names = [...new Set((tagNames || []).map((t) => String(t).trim()).filter(Boolean))];
-  for (const name of names) {
-    const tag = await getOrCreateTag(env, name);
-    if (tag) await env.DB.prepare("INSERT OR IGNORE INTO link_tags (link_id, tag_id) VALUES (?, ?)").bind(linkId, tag.id).run();
-  }
+  const idByName = await ensureTagIds(env, names);
+  const tagIds = names.map((n) => idByName.get(n)).filter((x) => x != null);
+  // Batch 2 (DB-02): DELETE + INSERTs in ONE batch() — a failure can no
+  // longer leave half the tags replaced.
+  await env.DB.batch(buildLinkTagStatements(env, linkId, tagIds));
   return names;
 }
 export async function getLinkTags(env, linkId) {
@@ -287,6 +334,35 @@ export async function getLinkTags(env, linkId) {
     "SELECT t.id, t.name FROM tags t JOIN link_tags lt ON lt.tag_id = t.id WHERE lt.link_id = ? ORDER BY t.id"
   ).bind(linkId).all();
   return results || [];
+}
+// Batch 2 (DB-01): batched tag fetch — ONE query for any number of links
+// (chunked at 100 ids per query, Rev 2 rule 2.4a). Returns
+// Map<linkId, [{id, name}]> with every requested id present (empty array
+// when a link has no tags). This is what kills the N+1: list / detail /
+// export / random now do 1 main query + 1 tag query, independent of N.
+export async function getTagsForLinks(env, linkIds) {
+  const ids = [...new Set((linkIds || []).map(Number).filter(Boolean))];
+  const byLink = new Map(ids.map((id) => [id, []]));
+  for (const chunk of chunkArray(ids, 100)) {
+    const { results } = await env.DB.prepare(
+      `SELECT lt.link_id, t.id, t.name FROM tags t JOIN link_tags lt ON lt.tag_id = t.id WHERE lt.link_id IN (${chunk.map(() => "?").join(",")}) ORDER BY lt.link_id, t.id`
+    ).bind(...chunk).all();
+    for (const r of results || []) {
+      const list = byLink.get(r.link_id);
+      if (list) list.push({ id: r.id, name: r.name });
+    }
+  }
+  return byLink;
+}
+// Attach tags (one batched query) + signed covers to already-fetched
+// rows. Signing is per-row HMAC CPU work, not D1 — the D1 read count
+// stays 1 (tags) however many rows there are.
+export async function rowsToLinksSigned(env, rows) {
+  const list = rows || [];
+  const tagsByLink = await getTagsForLinks(env, list.map((r) => r.id));
+  const out = [];
+  for (const row of list) out.push(await rowToLinkSigned(env, row, tagsByLink.get(row.id) || []));
+  return out;
 }
 export function rowToLink(row, tags = []) {
   if (!row) return null;

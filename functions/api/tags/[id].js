@@ -22,6 +22,14 @@ export async function onRequestDelete(context) {
   const id = Number(context.params.id);
   const row = await context.env.DB.prepare("SELECT id FROM tags WHERE id = ?").bind(id).first();
   if (!row) return fail("找不到这个标签", 404);
-  await context.env.DB.prepare("DELETE FROM tags WHERE id = ?").bind(id).run();
+  // Batch 2: explicit link_tags cleanup in the same batch as the tag
+  // delete — same RV-01 reasoning as links/[id].js: D1 enforces
+  // ON DELETE CASCADE, so this deletes zero rows when the cascade
+  // already ran, and keeps the code correct on a SQLite connection
+  // with foreign_keys off.
+  await context.env.DB.batch([
+    context.env.DB.prepare("DELETE FROM link_tags WHERE tag_id = ?").bind(id),
+    context.env.DB.prepare("DELETE FROM tags WHERE id = ?").bind(id),
+  ]);
   return ok({ deleted: id });
 }

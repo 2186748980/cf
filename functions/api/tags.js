@@ -19,6 +19,17 @@ export async function onRequestPost(context) {
   if (name.length > 30) return fail("标签名最长 30 个字符");
   const existing = await context.env.DB.prepare("SELECT id, name FROM tags WHERE name = ?").bind(name).first();
   if (existing) return ok({ tag: existing });
-  const r = await context.env.DB.prepare("INSERT INTO tags (name) VALUES (?)").bind(name).run();
-  return ok({ tag: { id: r.meta.last_row_id, name } }, 201);
+  // Batch 2 (DB-04, same class as the duplicate-URL race): a concurrent
+  // create of the same new name hits the UNIQUE constraint — re-check
+  // and return the existing tag instead of surfacing a 500.
+  try {
+    const r = await context.env.DB.prepare("INSERT INTO tags (name) VALUES (?)").bind(name).run();
+    return ok({ tag: { id: r.meta.last_row_id, name } }, 201);
+  } catch (e) {
+    if (/UNIQUE constraint failed: tags\.name/i.test(String((e && e.message) || e))) {
+      const row = await context.env.DB.prepare("SELECT id, name FROM tags WHERE name = ?").bind(name).first();
+      if (row) return ok({ tag: row });
+    }
+    throw e;
+  }
 }
