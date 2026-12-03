@@ -34,6 +34,7 @@
       <label class="check"><input type="checkbox" id="unseenFilter"> 未看过</label>
       <button id="randomBtn" class="btn small">随机一条</button>
     </div>
+    <p id="listLoading" class="hint hidden">加载中…</p>
     <div id="grid" class="grid"></div>
     <p id="emptyMsg" class="empty hidden">这里还没有条目，去「添加」粘贴一条链接吧。</p>
   </section>
@@ -53,6 +54,7 @@
       <button id="favTabFav" class="seg-btn active">收藏</button>
       <button id="favTabLater" class="seg-btn">稍后看</button>
     </div>
+    <p id="favLoading" class="hint hidden">加载中…</p>
     <div id="favGrid" class="grid"></div>
     <p id="favEmpty" class="empty hidden">这里还没有条目。</p>
   </section>
@@ -85,6 +87,7 @@
   <!-- Detail -->
   <section id="view-detail" class="view hidden">
     <button id="backBtn" class="btn small">← 返回</button>
+    <p id="detailLoading" class="hint hidden">加载中…</p>
     <img id="detailCover" class="detail-cover" alt="封面">
     <div class="row">
       <label class="btn small" for="detailCoverFile">更换封面</label>

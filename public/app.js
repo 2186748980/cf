@@ -13,11 +13,68 @@ const state = {
 function getKey() { return localStorage.getItem(KEY_NAME) || ""; }
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.remove("hidden"); setTimeout(() => t.classList.add("hidden"), 2500); }
 
+// Combine a caller-provided abort signal with the 30 s timeout so a
+// superseded request is actually cancelled instead of racing the new one.
+function requestSignal(external) {
+  const timeout = AbortSignal.timeout(30000);
+  if (!external) return timeout;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([external, timeout]);
+  const c = new AbortController();
+  external.addEventListener("abort", () => c.abort(external.reason), { once: true });
+  timeout.addEventListener("abort", () => c.abort(timeout.reason), { once: true });
+  return c.signal;
+}
+
+// Wrap an async event handler so a failed request shows a toast instead of
+// leaving an unhandled promise rejection. Aborted (superseded) requests
+// and 401s (the key modal is already shown by api()) stay silent.
+function guarded(fn) {
+  return (...args) => {
+    Promise.resolve()
+      .then(() => fn(...args))
+      .catch((e) => {
+        if (e && (e.name === "AbortError" || e.message === "unauthorized")) return;
+        toast(e && e.message ? e.message : "请求失败");
+      });
+  };
+}
+// Safety net: nothing may fail silently or as an uncaught rejection.
+window.addEventListener("unhandledrejection", (e) => {
+  const err = e && e.reason;
+  e.preventDefault();
+  if (err && err.name === "AbortError") return;
+  toast(err && err.message ? err.message : "请求失败");
+});
+
+// Loading indicators: a counter for the home list because loadAll and
+// loadFiltered can overlap; single flags for fav/detail (newest wins).
+let listLoadingCount = 0;
+function setListLoading(on) {
+  listLoadingCount = Math.max(0, listLoadingCount + (on ? 1 : -1));
+  $("#listLoading").classList.toggle("hidden", listLoadingCount === 0);
+}
+function setFavLoading(on) { $("#favLoading").classList.toggle("hidden", !on); }
+function setDetailLoading(on) { $("#detailLoading").classList.toggle("hidden", !on); }
+
+// Share one in-flight GET per URL so identical concurrent requests (e.g.
+// two fav-tab clicks, or a refresh racing an in-flight filter) do not hit
+// the API twice. Only in-flight promises are shared; settled results are
+// never cached, so a later call always refetches.
+const inflightGets = new Map();
+function dedupGet(key, fn) {
+  if (inflightGets.has(key)) return inflightGets.get(key);
+  const p = fn();
+  inflightGets.set(key, p);
+  const clear = () => { if (inflightGets.get(key) === p) inflightGets.delete(key); };
+  p.then(clear, clear);
+  return p;
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     ...opts,
     headers: { "content-type": "application/json", "x-api-key": getKey(), ...(opts.headers || {}) },
-    signal: AbortSignal.timeout(30000),
+    signal: requestSignal(opts.signal),
   });
   if (res.status === 401) { showKeyModal("密钥不对或已过期，请重新输入"); throw new Error("unauthorized"); }
   const data = await res.json().catch(() => ({}));
@@ -52,10 +109,21 @@ function showView(name) {
 document.querySelectorAll(".nav-btn").forEach((b) => b.addEventListener("click", () => showView(b.dataset.view)));
 
 // ---------------- home ----------------
+// In-flight loadAll is shared: concurrent callers (e.g. a mutation refresh
+// racing the boot load) get the same promise instead of firing duplicate
+// /api/links + /api/tags pairs.
+let loadAllInflight = null;
 async function loadAll() {
-  const [linksRes, tagsRes] = await Promise.all([api("/api/links"), api("/api/tags")]);
-  state.links = linksRes.links; state.tags = tagsRes.tags;
-  renderCapsules(); renderGrid();
+  if (loadAllInflight) return loadAllInflight;
+  setListLoading(true);
+  loadAllInflight = (async () => {
+    try {
+      const [linksRes, tagsRes] = await Promise.all([api("/api/links"), api("/api/tags")]);
+      state.links = linksRes.links; state.tags = tagsRes.tags;
+      renderCapsules(); renderGrid();
+    } finally { setListLoading(false); loadAllInflight = null; }
+  })();
+  return loadAllInflight;
 }
 function renderCapsules() {
   const box = $("#tagCapsules"); box.innerHTML = "";
@@ -74,6 +142,10 @@ function renderCapsules() {
     box.appendChild(b);
   }
 }
+// Filtered list load: aborts the previous in-flight request, ignores any
+// response superseded by a newer one, and never rejects — failures show a
+// toast and clear the loading state instead of failing silently.
+let listController = null, listSeq = 0;
 async function loadFiltered() {
   const q = new URLSearchParams();
   if (state.search) q.set("search", state.search);
@@ -82,8 +154,25 @@ async function loadFiltered() {
   if (state.minRating) q.set("minRating", String(state.minRating));
   if (state.unseenOnly) q.set("unseen", "1");
   q.set("sort", state.sort);
-  const res = await api("/api/links?" + q.toString());
-  state.links = res.links; renderGrid();
+  const url = "/api/links?" + q.toString();
+  return dedupGet(url, async () => {
+    if (listController) listController.abort();
+    const controller = new AbortController();
+    listController = controller;
+    const mySeq = ++listSeq;
+    setListLoading(true);
+    try {
+      const res = await api(url, { signal: controller.signal });
+      if (mySeq !== listSeq) return; // superseded by a newer filter change
+      state.links = res.links; renderGrid();
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
+      if (mySeq !== listSeq) return;
+      toast(e && e.message ? e.message : "加载失败");
+    } finally {
+      setListLoading(false);
+    }
+  });
 }
 function cardEl(l) {
   const d = document.createElement("div"); d.className = "card";
@@ -104,15 +193,26 @@ function cardEl(l) {
 }
 function escapeHtml(s) { return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 async function toggleField(id, field, value) {
-  await api("/api/links/" + id, { method: "PATCH", body: JSON.stringify({ [field]: value }) });
-  await loadFiltered();
+  try {
+    await api("/api/links/" + id, { method: "PATCH", body: JSON.stringify({ [field]: value }) });
+    await loadFiltered();
+  } catch (e) {
+    if (e && e.name === "AbortError") return;
+    toast(e && e.message ? e.message : "操作失败");
+  }
 }
 function renderGrid() {
   const g = $("#grid"); g.innerHTML = "";
   $("#emptyMsg").classList.toggle("hidden", state.links.length > 0);
   for (const l of state.links) g.appendChild(cardEl(l));
 }
-$("#searchInput").addEventListener("input", (e) => { state.search = e.target.value.trim(); loadFiltered(); });
+// Search is debounced 300 ms so typing does not fire a request per keystroke.
+let searchTimer = null;
+$("#searchInput").addEventListener("input", (e) => {
+  state.search = e.target.value.trim();
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => { loadFiltered(); }, 300);
+});
 $("#sortSelect").addEventListener("change", (e) => { state.sort = e.target.value; loadFiltered(); });
 $("#ratingFilter").addEventListener("change", (e) => { state.minRating = Number(e.target.value); loadFiltered(); });
 $("#unseenFilter").addEventListener("change", (e) => { state.unseenOnly = e.target.checked; loadFiltered(); });
@@ -136,32 +236,48 @@ function renderTagList() {
     row.querySelector('[data-act="filter"]').addEventListener("click", () => {
       state.selectedTags = new Set([t.id]); state.chinese = false; showView("home"); loadFiltered(); renderCapsules();
     });
-    row.querySelector('[data-act="rename"]').addEventListener("click", async () => {
+    row.querySelector('[data-act="rename"]').addEventListener("click", guarded(async () => {
       const name = prompt("新标签名", t.name); if (!name || name.trim() === t.name) return;
       await api("/api/tags/" + t.id, { method: "PATCH", body: JSON.stringify({ name: name.trim() }) });
       await loadAll(); renderTagList();
-    });
-    row.querySelector('[data-act="del"]').addEventListener("click", async () => {
+    }));
+    row.querySelector('[data-act="del"]').addEventListener("click", guarded(async () => {
       if (!confirm(`删除标签「${t.name}」？条目本身不会被删除。`)) return;
       await api("/api/tags/" + t.id, { method: "DELETE" }); await loadAll(); renderTagList();
-    });
+    }));
     box.appendChild(row);
   }
 }
-$("#createTagBtn").addEventListener("click", async () => {
+$("#createTagBtn").addEventListener("click", guarded(async () => {
   const name = $("#newTagInput").value.trim(); if (!name) return;
   await api("/api/tags", { method: "POST", body: JSON.stringify({ name }) });
   $("#newTagInput").value = ""; await loadAll(); renderTagList();
-});
+}));
 
 // ---------------- favorites ----------------
 $("#favTabFav").addEventListener("click", () => { state.favTab = "fav"; $("#favTabFav").classList.add("active"); $("#favTabLater").classList.remove("active"); renderFav(); });
 $("#favTabLater").addEventListener("click", () => { state.favTab = "later"; $("#favTabLater").classList.add("active"); $("#favTabFav").classList.remove("active"); renderFav(); });
+// Fav list: identical concurrent loads share one request; a stale response
+// (older tab) never overwrites a newer one; failures toast and clear the
+// loading state instead of failing silently.
+let favSeq = 0;
 async function renderFav() {
-  const res = await api(state.favTab === "fav" ? "/api/links?favorite=1" : "/api/links?watchLater=1");
-  const g = $("#favGrid"); g.innerHTML = "";
-  $("#favEmpty").classList.toggle("hidden", res.links.length > 0);
-  for (const l of res.links) g.appendChild(cardEl(l));
+  const url = state.favTab === "fav" ? "/api/links?favorite=1" : "/api/links?watchLater=1";
+  const mySeq = ++favSeq;
+  setFavLoading(true);
+  try {
+    const res = await dedupGet(url, () => api(url));
+    if (mySeq !== favSeq) return; // superseded by a newer tab switch
+    const g = $("#favGrid"); g.innerHTML = "";
+    $("#favEmpty").classList.toggle("hidden", res.links.length > 0);
+    for (const l of res.links) g.appendChild(cardEl(l));
+  } catch (e) {
+    if (e && e.name === "AbortError") return;
+    if (mySeq !== favSeq) return;
+    toast(e && e.message ? e.message : "加载失败");
+  } finally {
+    if (mySeq === favSeq) setFavLoading(false);
+  }
 }
 
 // ---------------- add ----------------
@@ -226,9 +342,35 @@ $("#saveBtn").addEventListener("click", async () => {
 });
 
 // ---------------- detail ----------------
+// Detail load: shows the detail view with a loading state immediately,
+// aborts a previous in-flight detail request, and never leaves a stale
+// response or a silent failure — errors toast and return to home.
+let detailController = null, detailSeq = 0;
 async function openDetail(id) {
   state.detailId = id;
-  const r = await api("/api/links/" + id);
+  if (detailController) detailController.abort();
+  const controller = new AbortController();
+  detailController = controller;
+  const mySeq = ++detailSeq;
+  showView("detail");
+  setDetailLoading(true);
+  // Clear the previous entry's content while the new one loads.
+  $("#detailCover").style.display = "none";
+  $("#detailTitle").value = ""; $("#detailNote").value = ""; $("#detailMeta").textContent = "";
+  $("#detailTagPicker").innerHTML = ""; $("#relatedGrid").innerHTML = "";
+  let r;
+  try {
+    r = await api("/api/links/" + id, { signal: controller.signal });
+  } catch (e) {
+    if (mySeq === detailSeq) setDetailLoading(false);
+    if (e && e.name === "AbortError") return;
+    if (mySeq !== detailSeq) return;
+    toast(e && e.message ? e.message : "加载失败");
+    showView("home");
+    return;
+  }
+  if (mySeq !== detailSeq) return; // superseded by a newer detail open
+  setDetailLoading(false);
   const l = r.link;
   $("#detailCover").src = l.cover || "";
   $("#detailCover").style.display = l.cover ? "" : "none";
@@ -242,11 +384,11 @@ async function openDetail(id) {
   for (const t of state.tags) {
     const b = document.createElement("button");
     b.className = "cap" + (current.has(t.name) ? " active" : ""); b.textContent = t.name;
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", guarded(async () => {
       current.has(t.name) ? current.delete(t.name) : current.add(t.name);
       await api("/api/links/" + id, { method: "PATCH", body: JSON.stringify({ tags: [...current] }) });
       openDetail(id); await loadAll();
-    });
+    }));
     box.appendChild(b);
   }
   $("#detailFavBtn").textContent = l.favorite ? "已收藏 ★" : "收藏";
@@ -259,30 +401,30 @@ function renderStars(rating) {
   const box = $("#detailStars"); box.innerHTML = "";
   for (let i = 1; i <= 5; i++) {
     const s = document.createElement("span"); s.textContent = "★"; s.className = rating && i <= rating ? "lit" : "";
-    s.addEventListener("click", async () => {
+    s.addEventListener("click", guarded(async () => {
       const next = rating === i ? null : i;
       await api("/api/links/" + state.detailId, { method: "PATCH", body: JSON.stringify({ rating: next }) });
       renderStars(next); await loadAll();
-    });
+    }));
     box.appendChild(s);
   }
 }
 $("#backBtn").addEventListener("click", () => showView("home"));
-$("#detailTitle").addEventListener("change", async (e) => { await api("/api/links/" + state.detailId, { method: "PATCH", body: JSON.stringify({ title: e.target.value }) }); await loadAll(); });
-$("#detailNote").addEventListener("change", async (e) => { await api("/api/links/" + state.detailId, { method: "PATCH", body: JSON.stringify({ note: e.target.value }) }); });
-$("#openOriginalBtn").addEventListener("click", async () => {
+$("#detailTitle").addEventListener("change", guarded(async (e) => { await api("/api/links/" + state.detailId, { method: "PATCH", body: JSON.stringify({ title: e.target.value }) }); await loadAll(); }));
+$("#detailNote").addEventListener("change", guarded(async (e) => { await api("/api/links/" + state.detailId, { method: "PATCH", body: JSON.stringify({ note: e.target.value }) }); }));
+$("#openOriginalBtn").addEventListener("click", guarded(async () => {
   const r = await api("/api/links/" + state.detailId);
   window.open(r.link.url, "_blank", "noopener");
   await api("/api/links/" + state.detailId, { method: "PATCH", body: JSON.stringify({ seen: true }) });
   await loadAll();
-});
-$("#detailFavBtn").addEventListener("click", async () => { const r = await api("/api/links/" + state.detailId); await toggleField(state.detailId, "favorite", !r.link.favorite); openDetail(state.detailId); });
-$("#detailLaterBtn").addEventListener("click", async () => { const r = await api("/api/links/" + state.detailId); await toggleField(state.detailId, "watchLater", !r.link.watchLater); openDetail(state.detailId); });
-$("#detailDeleteBtn").addEventListener("click", async () => {
+}));
+$("#detailFavBtn").addEventListener("click", guarded(async () => { const r = await api("/api/links/" + state.detailId); await toggleField(state.detailId, "favorite", !r.link.favorite); openDetail(state.detailId); }));
+$("#detailLaterBtn").addEventListener("click", guarded(async () => { const r = await api("/api/links/" + state.detailId); await toggleField(state.detailId, "watchLater", !r.link.watchLater); openDetail(state.detailId); }));
+$("#detailDeleteBtn").addEventListener("click", guarded(async () => {
   if (!confirm("确定删除这条链接吗？")) return;
   await api("/api/links/" + state.detailId, { method: "DELETE" });
   await loadAll(); showView("home");
-});
+}));
 // Replace the cover of an existing entry: pick a local image (shrunk in
 // the browser, like the add page) or paste a remote image URL. The file is
 // uploaded via /api/upload-cover first, then PATCH sets the R2 coverKey.
@@ -309,19 +451,20 @@ $("#detailCoverUrlBtn").addEventListener("click", async () => {
 });
 
 // ---------------- settings ----------------
-$("#exportBtn").addEventListener("click", async () => {
+$("#exportBtn").addEventListener("click", guarded(async () => {
   const withCovers = $("#exportCovers").checked ? "?covers=1" : "";
   const res = await fetch("/api/export" + withCovers, { headers: { "x-api-key": getKey() }, signal: AbortSignal.timeout(60000) });
+  if (!res.ok) throw new Error("导出失败 " + res.status);
   const data = await res.json();
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob); a.download = `link-collection-backup-${new Date().toISOString().slice(0, 10)}.json`; a.click();
   toast("已导出 " + (data.links ? data.links.length : 0) + " 条");
-});
+}));
 $("#importBtn").addEventListener("click", async () => {
   const f = $("#importFile").files[0]; if (!f) { toast("请先选择备份 JSON 文件"); return; }
-  const text = await f.text(); let backup;
-  try { backup = JSON.parse(text); } catch { toast("文件不是有效的 JSON"); return; }
+  let backup;
+  try { backup = JSON.parse(await f.text()); } catch { toast("文件不是有效的 JSON"); return; }
   if (!Array.isArray(backup.links)) { toast("备份里没有 links 数组"); return; }
   const mode = confirm("点「确定」= 合并（跳过重复链接），点「取消」= 覆盖（先清空现有链接，不可撤销）") ? "merge" : "replace";
   try {
